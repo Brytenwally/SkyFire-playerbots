@@ -22,6 +22,7 @@
 #include "RBAC.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
+#include "Opcodes.h"
 #include "WorldSession.h"
 
 #include <algorithm>
@@ -49,6 +50,18 @@ public:
         // the only path that did this before, so ungrouped bots stayed invisible.
         if (!player->GetSession()->IsBot() && player->IsInWorld())
             sPlayerbotMgr->SyncNearbyBotVisibility(player, diff);
+    }
+
+    // While +walk is pathing, drop client movement so WASD cannot fight the spline.
+    // Knockback acks still apply. Idle +walk leaves movement alone.
+    bool OnValidateMovement(Player* player, Unit* mover, MovementInfo const& /*movement*/, uint16 opcode) override
+    {
+        if (!player || mover != player || opcode == CMSG_MOVE_KNOCK_BACK_ACK)
+            return true;
+        PlayerbotAI* ai = sPlayerbotMgr->GetBotAI(player);
+        if (!ai || !ai->IsSelfWalkDriving())
+            return true;
+        return false;
     }
 
     void OnLogout(Player* player) override
@@ -205,6 +218,7 @@ public:
             SF_LOG_INFO("modules", "[mod-playerbots] %s", report.c_str());
         }
 
+        sPlayerbotMgr->LoadQuestSpawns();
         sBotVendorHubs->Load();
         sBotPreferredMounts->Load();
     }
@@ -231,6 +245,8 @@ public:
         static std::vector<ChatCommand> playerbotCommandTable =
         {
             { "status", rbac::RBAC_PERM_COMMAND_GM, true, &HandlePlayerbotStatusCommand, "", },
+            { "godparty", rbac::RBAC_PERM_COMMAND_CHEAT_GOD, false, &HandlePlayerbotGodPartyCommand, "Syntax: .playerbots godparty on|off|status", },
+            { "god", rbac::RBAC_PERM_COMMAND_CHEAT_GOD, true, &HandlePlayerbotGodCommand, "Syntax: .playerbots god <name> on|off|status", },
             { "add",    rbac::RBAC_PERM_COMMAND_GM, true, &HandlePlayerbotAddCommand,    "", },
             { "remove", rbac::RBAC_PERM_COMMAND_GM, true, &HandlePlayerbotRemoveCommand, "", },
             { "summon", rbac::RBAC_PERM_COMMAND_GM, false, &HandlePlayerbotSummonCommand, "", },
@@ -247,6 +263,90 @@ public:
             { "playerbots", rbac::RBAC_PERM_COMMAND_GM, true, NULL, "", playerbotCommandTable },
         };
         return commandTable;
+    }
+
+    static bool HandlePlayerbotGodPartyCommand(ChatHandler* handler, char const* args)
+    {
+        std::istringstream stream(args ? args : "");
+        std::string mode, extra;
+        if (!(stream >> mode) || (stream >> extra) ||
+            (mode != "on" && mode != "off" && mode != "status"))
+        {
+            handler->SendSysMessage("Syntax: .playerbots godparty on|off|status");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        Player* issuer = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
+        Group* group = issuer ? issuer->GetGroup() : nullptr;
+        if (!group)
+        {
+            handler->SendSysMessage("You must be in a party or raid.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        uint32 enabled = 0, disabled = 0, skipped = 0;
+        for (GroupReference* itr = group->GetFirstMember(); itr; itr = itr->next())
+        {
+            Player* member = itr->GetSource();
+            if (!member || !member->GetSession() ||
+                (member != issuer && (!member->GetSession()->IsBot() || !sPlayerbotMgr->IsBot(member->GetGUID()))))
+            {
+                ++skipped;
+                continue;
+            }
+            if (member != issuer && handler->HasLowerSecurity(member, 0))
+            {
+                ++skipped;
+                continue;
+            }
+            if (mode == "on")
+                member->SetCommandStatusOn(CHEAT_GOD);
+            else if (mode == "off")
+                member->SetCommandStatusOff(CHEAT_GOD);
+            if (member->GetCommandStatus(CHEAT_GOD))
+                ++enabled;
+            else
+                ++disabled;
+        }
+        handler->PSendSysMessage("Party godmode: %u ON, %u OFF, %u skipped. Includes you and online socket bots; resets on logout.",
+            enabled, disabled, skipped);
+        return true;
+    }
+
+    static bool HandlePlayerbotGodCommand(ChatHandler* handler, char const* args)
+    {
+        std::istringstream stream(args ? args : "");
+        std::string name, mode, extra;
+        if (!(stream >> name >> mode) || (stream >> extra) ||
+            (mode != "on" && mode != "off" && mode != "status") || !normalizePlayerName(name))
+        {
+            handler->SendSysMessage("Syntax: .playerbots god <name> on|off|status");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        Player* bot = ObjectAccessor::FindPlayerByName(name);
+        if (!bot || !bot->GetSession() || !bot->GetSession()->IsBot() ||
+            !sPlayerbotMgr->IsBot(bot->GetGUID()))
+        {
+            handler->PSendSysMessage("'%s' is not an online socket bot.", name.c_str());
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        if (handler->HasLowerSecurity(bot, 0))
+            return false;
+
+        if (mode == "on")
+            bot->SetCommandStatusOn(CHEAT_GOD);
+        else if (mode == "off")
+            bot->SetCommandStatusOff(CHEAT_GOD);
+
+        handler->PSendSysMessage("Bot '%s': godmode %s (until logout).", bot->GetName().c_str(),
+            bot->GetCommandStatus(CHEAT_GOD) ? "ON" : "OFF");
+        return true;
     }
 
     static bool HandlePlayerbotStatusCommand(ChatHandler* handler, char const* /*args*/)
@@ -482,7 +582,7 @@ public:
                 handler->SetSentErrorMessage(true);
                 return false;
             }
-            handler->SendSysMessage("Self-bot AI detached. You control combat again.");
+            handler->SendSysMessage("Self-bot AI detached. You control combat and movement again.");
             return true;
         }
 
@@ -494,7 +594,7 @@ public:
                 handler->SetSentErrorMessage(true);
                 return false;
             }
-            handler->SendSysMessage("Self-bot AI attached. You move; the AI casts in combat.");
+            handler->SendSysMessage("Self-bot AI attached. You move; the AI casts in combat. Whisper yourself nc +walk to let it path when it must.");
             return true;
         }
 

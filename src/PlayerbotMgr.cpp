@@ -10,6 +10,7 @@
 #include "AccountMgr.h"
 #include "BotEnchants.h"
 #include "BotGearSets.h"
+#include "BotGuildPackets.h"
 #include "BotPreferredMounts.h"
 #include "BotStatWeights.h"
 #include "BotTeleportMaps.h"
@@ -46,6 +47,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 PlayerbotMgr* PlayerbotMgr::instance()
@@ -107,6 +109,8 @@ void PlayerbotMgr::LoadConfig()
             configPath.c_str());
 
     _enabled = sConfigMgr->GetBoolDefault("Playerbots.Enable", false);
+    _signGuildCharters = sConfigMgr->GetBoolDefault("Playerbots.Guild.SignCharters", true);
+    _acceptGuildInvites = sConfigMgr->GetBoolDefault("Playerbots.Guild.AcceptInvites", true);
     _randomBotsEnabled = sConfigMgr->GetBoolDefault("Playerbots.RandomBots.Enable", false);
     _maxRandomBots = uint32(sConfigMgr->GetIntDefault("Playerbots.RandomBots.MaxBots", 0));
     _accountPrefix = sConfigMgr->GetStringDefault("Playerbots.RandomBots.AccountPrefix", "RNDBOT");
@@ -245,6 +249,9 @@ void PlayerbotMgr::LoadConfig()
     if (_saveManaThreshold > 100.0f) _saveManaThreshold = 100.0f;
     if (_waitForAttackSeconds > 30) _waitForAttackSeconds = 30;
 
+    // Rebuild at the world update barrier, never inside a map-worker callback.
+    _questSpawnsReloadPending = true;
+
     // Force a candidate reload so prefix changes take effect on .reload config.
     _candidatesLoaded = false;
 
@@ -257,13 +264,144 @@ void PlayerbotMgr::LoadConfig()
         SF_LOG_INFO("modules", "[mod-playerbots] Disabled via configuration.");
 }
 
+void PlayerbotMgr::LoadQuestSpawns()
+{
+    _questSpawnsReloadPending = false;
+    // Two bulk reads per startup/reload replace per-bot synchronous queries.
+    // Build both tables before publishing, retaining the previous snapshot if
+    // either read fails (or a spawn table is unexpectedly empty).
+    QueryResult creatures = WorldDatabase.Query(
+        "SELECT map, id, position_x, position_y, position_z FROM creature ORDER BY guid");
+    QueryResult objects = WorldDatabase.Query(
+        "SELECT map, id, position_x, position_y, position_z FROM gameobject ORDER BY guid");
+    if (!creatures || !objects)
+    {
+        SF_LOG_ERROR("modules", "[mod-playerbots] Quest spawn index not replaced: spawn read failed or table empty. Retry with .playerbots reload.");
+        return;
+    }
+
+    BotQuestSpawns next;
+    uint32 count = 0;
+    auto load = [&next, &count](QueryResult& rows, bool gameObject)
+    {
+        do
+        {
+            Field* fields = rows->Fetch();
+            next.Add(gameObject, fields[0].GetUInt32(), fields[1].GetUInt32(),
+                { fields[2].GetFloat(), fields[3].GetFloat(), fields[4].GetFloat() });
+            ++count;
+        } while (rows->NextRow());
+    };
+    load(creatures, false);
+    load(objects, true);
+    _questSpawns = std::move(next);
+    SF_LOG_INFO("modules", "[mod-playerbots] Indexed %u quest travel spawn positions; AI lookups require no SQL.", count);
+}
+
+void PlayerbotMgr::ObserveGuildPacket(uint64 bot, uint64 generation, WorldPacket const& packet)
+{
+    // Called by SendPacket, potentially on a map worker. Never touch Player,
+    // guild state, configuration, or the database here.
+    if (packet.GetOpcode() != SMSG_GUILD_INVITE && packet.GetOpcode() != SMSG_PETITION_SHOW_SIGNATURES)
+        return;
+    GuildRequest request;
+    request.bot = bot;
+    request.generation = generation;
+    request.received = std::chrono::steady_clock::now();
+    if (packet.GetOpcode() == SMSG_PETITION_SHOW_SIGNATURES)
+    {
+        BotGuildPackets::Offer offer;
+        if (!BotGuildPackets::ReadOffer(packet, bot, offer) || offer.alreadySigned)
+            return;
+        request.petition = offer.petition;
+        request.owner = offer.owner;
+    }
+    std::lock_guard<std::mutex> lock(_guildRequestsMutex);
+    for (auto const& queued : _guildRequests)
+        if (queued.bot == bot && queued.generation == generation && queued.petition == request.petition)
+            return;
+    if (_guildRequests.size() < 1024)
+        _guildRequests.push_back(request);
+}
+
+bool PlayerbotMgr::CanRecruitBot(Player* requester, Player* bot) const
+{
+    if (!requester || !requester->IsInWorld() || !requester->GetSession() || requester->GetSession()->IsBot())
+        return false;
+    // Public pool bots can join anyone eligible. Human-owned alts may only be
+    // recruited by their owner or a GM; self-bots never install this observer.
+    return requester->GetSession()->GetAccountId() == bot->GetSession()->GetAccountId() ||
+        requester->GetSession()->GetSecurity() >= AccountTypes::SEC_GAMEMASTER ||
+        IsBotAccount(bot->GetSession()->GetAccountId());
+}
+
+void PlayerbotMgr::ProcessGuildRequests()
+{
+    // Bound synchronous core guild/petition work per tick, independently of
+    // population size and AI activity throttling. No idle-bot database polls.
+    std::deque<GuildRequest> requests;
+    {
+        std::lock_guard<std::mutex> lock(_guildRequestsMutex);
+        while (!_guildRequests.empty() && requests.size() < 16)
+        {
+            requests.push_back(_guildRequests.front());
+            _guildRequests.pop_front();
+        }
+    }
+    for (auto const& request : requests)
+    {
+        if (std::chrono::steady_clock::now() - request.received > std::chrono::seconds(30))
+            continue;
+        auto generation = _guildGenerations.find(request.bot);
+        auto found = _bots.find(request.bot);
+        if (generation == _guildGenerations.end() || generation->second != request.generation || found == _bots.end())
+            continue;
+        WorldSession* session = found->second;
+        Player* bot = session->GetPlayer();
+        if (!session->IsBot() || !bot || !bot->IsInWorld() || bot->GetGuildId())
+            continue;
+        if (request.petition)
+        {
+            if (!_signGuildCharters || bot->GetGuildIdInvited() ||
+                !CanRecruitBot(ObjectAccessor::FindPlayer(request.owner), bot))
+                continue;
+            WorldPacket sign(CMSG_PETITION_SIGN);
+            BotGuildPackets::WriteSignature(sign, request.petition);
+            session->HandlePetitionSignOpcode(sign);
+        }
+        else if (_acceptGuildInvites && bot->GetGuildIdInvited())
+        {
+            WorldPacket response;
+            if (CanRecruitBot(ObjectAccessor::FindPlayer(bot->GetLastGuildInviterGUID()), bot))
+                session->HandleGuildAcceptOpcode(response);
+            else
+                session->HandleGuildDeclineOpcode(response);
+        }
+    }
+}
+
 void PlayerbotMgr::Update(uint32 diff)
 {
     if (!_enabled)
         return;
 
+    if (_questSpawnsReloadPending)
+        LoadQuestSpawns();
+
+    // OnWorldUpdate runs after MapManager's update barrier. Map workers read
+    // this snapshot next tick; never modify it from a player/map callback.
+    _realPlayerGuids.clear();
+    for (auto const& entry : sWorld->GetAllSessions())
+    {
+        WorldSession* session = entry.second;
+        Player* player = session && !session->IsBot() ? session->GetPlayer() : nullptr;
+        if (player && player->IsInWorld())
+            _realPlayerGuids.push_back(player->GetGUID());
+    }
+
     // Drop bots whose player has left the world for any reason.
     CleanupDeadBots();
+    ProcessGuildRequests();
 
     // Alt bots of a player who logged out: logged out now, which saves them.
     if (!_pendingAltLogouts.empty())
@@ -662,6 +800,7 @@ void PlayerbotMgr::CleanupDeadBots()
         {
             uint64 guid = it->first;
             it = _bots.erase(it);
+            _guildGenerations.erase(guid);
             _randomBots.erase(guid);
             DestroyBotAI(guid);
             delete session;
@@ -1286,6 +1425,12 @@ void PlayerbotMgr::FinishSpawnBot(PendingBotLogin& pending)
     }
 
     _bots[characterGuid] = botSession;
+    uint64 const guildGeneration = ++_nextGuildGeneration;
+    _guildGenerations[characterGuid] = guildGeneration;
+    botSession->SetPacketObserver([this, characterGuid, guildGeneration](WorldPacket const& packet)
+    {
+        ObserveGuildPacket(characterGuid, guildGeneration, packet);
+    });
     if (isRandom)
         _randomBots.insert(characterGuid);
 
@@ -1562,7 +1707,7 @@ bool PlayerbotMgr::ToggleSelfBot(Player* player, std::string* report)
     {
         DetachSelfBot(player);
         if (report)
-            *report = "Self-bot AI detached. You control combat again.";
+            *report = "Self-bot AI detached. You control combat and movement again.";
         return true;
     }
 
@@ -1575,7 +1720,7 @@ bool PlayerbotMgr::ToggleSelfBot(Player* player, std::string* report)
     }
 
     if (report)
-        *report = "Self-bot AI attached. You move; the AI casts in combat. Use .playerbots self again to detach.";
+        *report = "Self-bot AI attached. You move; the AI casts in combat. Whisper yourself nc +walk to let it path when it must (loot, target, avoid) and give the keys back while idle. Use .playerbots self again to detach.";
     return true;
 }
 
@@ -1587,6 +1732,7 @@ bool PlayerbotMgr::RemoveBot(uint64 characterGuid)
 
     WorldSession* botSession = it->second;
     _bots.erase(it);
+    _guildGenerations.erase(characterGuid);
     _randomBots.erase(characterGuid);
     DestroyBotAI(characterGuid);
 
@@ -1616,6 +1762,11 @@ void PlayerbotMgr::LogoutAllBots()
         delete pair.second;
 
     _bots.clear();
+    _guildGenerations.clear();
+    {
+        std::lock_guard<std::mutex> lock(_guildRequestsMutex);
+        _guildRequests.clear();
+    }
     _randomBots.clear();
     _selfBots.clear();
 }
@@ -2166,7 +2317,8 @@ namespace
         uint32 const level    = bot->getLevel();
         uint32 const classBit = 1u << (bot->getClass() - 1);
         uint32 const raceBit  = 1u << (bot->getRace() - 1);
-        uint32 const minReq   = level > 10 ? (level - 10) : 1;
+        // Starter equipment can have RequiredLevel=0.
+        uint32 const minReq   = level > 10 ? (level - 10) : 0;
         int qualityCap = std::max(0, std::min(maxQuality, int(ITEM_QUALITY_LEGENDARY)));
         int qualityMin = std::max(0, std::min(minQuality, qualityCap));
 
@@ -2750,16 +2902,36 @@ namespace
     }
 
     // Equips a fresh copy of the item into whichever slot the core picks.
-    bool EquipItemEntry(Player* bot, uint32 entry)
+    bool EquipItemEntry(Player* bot, uint32 entry, uint8 slot)
     {
         if (!entry)
             return false;
 
         uint16 dest = 0;
-        if (bot->CanEquipNewItem(NULL_SLOT, dest, entry, false) != EQUIP_ERR_OK)
+        if (bot->CanEquipNewItem(slot, dest, entry, true) != EQUIP_ERR_OK)
             return false;
 
-        return bot->EquipNewItem(dest, entry, true) != nullptr;
+        Item* worn = bot->GetItemByPos(dest);
+        if (!worn)
+            return bot->EquipNewItem(dest, entry, true) != nullptr;
+        if (worn->GetEntry() == entry)
+            return true;
+
+        // Stage the replacement in inventory, then let the core validate and
+        // swap both items. A full bag or failed swap leaves worn gear intact.
+        ItemPosCountVec storage;
+        if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, storage, entry, 1) != EQUIP_ERR_OK)
+            return false;
+        Item* replacement = bot->StoreNewItem(storage, entry, true);
+        if (!replacement)
+            return false;
+        uint16 const source = replacement->GetPos();
+        bot->SwapItem(source, dest);
+        if (bot->GetItemByPos(dest) == replacement)
+            return true;
+        if (bot->GetItemByPos(source) == replacement)
+            bot->DestroyItem(replacement->GetBagSlot(), replacement->GetSlot(), true);
+        return false;
     }
 
     // Autogear's upgrade yardstick: the spec's weighted stats (BotEnchants::
@@ -2940,23 +3112,10 @@ namespace
             }
 
             for (uint32 entry : entries)
-                if (EquipItemEntry(bot, entry))
+                if (EquipItemEntry(bot, entry, slot))
                     return entry;
         }
         return 0;
-    }
-
-    // Removes everything currently equipped except the cosmetic shirt/tabard so
-    // a re-gear starts from a clean set of slots.
-    void ClearEquipment(Player* bot)
-    {
-        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
-        {
-            if (slot == EQUIPMENT_SLOT_BODY || slot == EQUIPMENT_SLOT_TABARD)
-                continue;
-            if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
-                bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
-        }
     }
 
     // Picks class/role-appropriate weapons (and shield/offhand/ranged).
@@ -3111,9 +3270,6 @@ namespace
         uint8 const fallbackArmor = primaryArmor == ITEM_SUBCLASS_ARMOR_PLATE
             ? uint8(ITEM_SUBCLASS_ARMOR_MAIL) : 0;
 
-        if (!g_gearRoll.incremental)
-            ClearEquipment(bot);
-
         // Best equippable item for a slot, optionally excluding an already-picked
         // entry (used to place two distinct rings/trinkets).
         auto equipOne = [&](std::string const& where, uint32 exclude, uint8 slot) -> uint32
@@ -3129,22 +3285,23 @@ namespace
             if (equipOne(plateOrPrimary, 0, equipSlot))
                 return;
 
-            if (!fallbackArmor)
-                return;
-
             std::string const mail =
                 "class=4 AND subclass=" + std::to_string(uint32(fallbackArmor)) + slot;
-            if (equipOne(mail, 0, equipSlot))
+            if (fallbackArmor && equipOne(mail, 0, equipSlot))
                 return;
 
-            // Starter mail/plate is often white. The green+ band leaves those slots empty.
+            // Every armor class needs a white starter fallback, not just plate/mail.
+            // Do not weaken the requested quality for an already equipped slot.
+            if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, equipSlot))
+                return;
             if (minQuality <= int(ITEM_QUALITY_NORMAL))
                 return;
 
             if (EquipBestForSlot(bot, plateOrPrimary, primary, 0, int(ITEM_QUALITY_NORMAL), maxQuality,
                 equipSlot))
                 return;
-            EquipBestForSlot(bot, mail, primary, 0, int(ITEM_QUALITY_NORMAL), maxQuality, equipSlot);
+            if (fallbackArmor)
+                EquipBestForSlot(bot, mail, primary, 0, int(ITEM_QUALITY_NORMAL), maxQuality, equipSlot);
         };
 
         equipArmorSlot("InventoryType=1", EQUIPMENT_SLOT_HEAD);
@@ -3175,11 +3332,24 @@ namespace
         if (hasGearBag)
         {
             BotGearSets::ClearStoredSet(bot);
+            std::vector<std::pair<uint8, uint64>> originalGear;
+            for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+                if (Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                    originalGear.emplace_back(slot, item->GetGUID());
             {
                 ScopedGearPool pvp(GearPool::PvpOnly);
                 GearBot(bot, role, specId, minQuality, maxQuality);
             }
             BotGearSets::StoreEquippedAsPvpSet(bot);
+            // The PvP pass may have bagged the old PvE gear. Restore it before
+            // selecting PvE replacements, including when that pool is empty.
+            for (auto const& worn : originalGear)
+                if (Item* item = bot->GetItemByGuid(worn.second))
+                {
+                    uint16 const dest = uint16(INVENTORY_SLOT_BAG_0) << 8 | worn.first;
+                    if (item->GetPos() != dest)
+                        bot->SwapItem(item->GetPos(), dest);
+                }
         }
 
         ScopedGearPool pve(GearPool::PveOnly);
@@ -3514,6 +3684,10 @@ void PlayerbotMgr::InitializeBot(Player* bot, int roleOverride, uint32 specOverr
         it->second->ResetGearSet();
         it->second->AfterInitRelocate(teleport);
     }
+
+    // Deferred first-login jobs must also count as initialized. Otherwise the
+    // ungeared sweep repeats init on starter-quality gear and loses the rolled role.
+    _autoInited.insert(bot->GetGUID());
 
     SF_LOG_INFO("modules",
         "[mod-playerbots] Initialized bot '%s': level %u %s %s, spec %s (%s), gear %s-%s%s.",

@@ -79,6 +79,7 @@ namespace
             case 84963:  // Inquisition
             case 31801:  // Seal of Truth
             case 20154:  // Seal of Righteousness
+            case 105361: // Seal of Command
             case 15473:  // Shadowform
             case 15286:  // Vampiric Embrace
             case 21562:  // Power Word: Fortitude
@@ -115,6 +116,7 @@ namespace
             case 108215: // Paralytic Poison (non-lethal)
             case 26573:  // Consecration
             case 768:    // Cat Form
+            case 62078:  // Swipe (Cat), area around the caster
             case 52610:  // Savage Roar
             case 5217:   // Tiger's Fury
             case 106951: // Berserk (feral)
@@ -128,6 +130,7 @@ namespace
             case 13877:  // Blade Flurry
             case 12472:  // Icy Veins
             case 31687:  // Summon Water Elemental
+            case 122:    // Frost Nova (centered on the caster)
             case 103958: // Metamorphosis
             case 49016:  // Unholy Frenzy
             case 63560:  // Dark Transformation
@@ -248,6 +251,26 @@ namespace
         }
     }
 
+    // Druid form abilities are cast by their form id, but only the shared base spell is
+    // learned: the client swaps the action-bar button, which socketless bots never send.
+    uint32 LearnedSpellFor(uint32 spellId)
+    {
+        switch (spellId)
+        {
+            case 33876:  // Mangle (Cat)
+            case 33878:  // Mangle (Bear)
+                return 33917;
+            case 106830: // Thrash (Cat)
+            case 77758:  // Thrash (Bear)
+                return 106832;
+            case 62078:  // Swipe (Cat)
+            case 779:    // Swipe (Bear)
+                return 106785;
+            default:
+                return spellId;
+        }
+    }
+
     uint32 InterruptSpellForClass(uint8 cls)
     {
         switch (cls)
@@ -297,6 +320,32 @@ uint32 CountNearbyEnemies(Player* bot, float range)
     return count ? count : 1;
 }
 
+uint32 CountEnemiesNear(Player* bot, Unit* around, float range)
+{
+    if (!bot || !around || range <= 0.0f)
+        return 0;
+
+    std::list<Unit*> list;
+    Skyfire::AnyUnfriendlyUnitInObjectRangeCheck check(around, bot, range);
+    Skyfire::UnitListSearcher<Skyfire::AnyUnfriendlyUnitInObjectRangeCheck> searcher(bot, list, check);
+    around->VisitNearbyObject(range, searcher);
+
+    uint32 count = 0;
+    bool sawCenter = false;
+    for (Unit* u : list)
+    {
+        if (!u || !u->IsAlive() || !bot->IsValidAttackTarget(u))
+            continue;
+        if (u == around)
+            sawCenter = true;
+        ++count;
+    }
+    // The grid search does not always yield the unit it is centered on.
+    if (!sawCenter && around->IsAlive() && bot->IsValidAttackTarget(around))
+        ++count;
+    return count;
+}
+
 bool WantsCooldowns(Context const& ctx)
 {
     if (!ctx.bot || !ctx.target || !StrategyOn(ctx.bot, "boost"))
@@ -306,7 +355,10 @@ bool WantsCooldowns(Context const& ctx)
     if (Creature const* creature = ctx.target->ToCreature())
         if (creature->isWorldBoss() || creature->IsDungeonBoss() || creature->isElite())
             return true;
-    return CountNearbyEnemies(ctx.bot, 10.0f) >= 3;
+    // Ranged bots stand outside the pack, so also count enemies on the target.
+    if (CountNearbyEnemies(ctx.bot, 10.0f) >= 3)
+        return true;
+    return CountEnemiesNear(ctx.bot, ctx.target, 8.0f) >= 3;
 }
 
 bool HasGroundEffect(Player* bot, uint32 spellId)
@@ -483,7 +535,7 @@ bool SpellReady(Player* bot, uint32 spellId)
 {
     if (!bot || !spellId)
         return false;
-    if (!bot->HasSpell(spellId))
+    if (!bot->HasSpell(spellId) && !bot->HasSpell(LearnedSpellFor(spellId)))
         return false;
     if (bot->HasSpellCooldown(spellId))
         return false;
@@ -613,6 +665,17 @@ bool ReadyToShapeshift(Player* bot, uint32 formSpellId)
     return true;
 }
 
+bool BreakFormForSpell(Player* bot, uint32 spellId)
+{
+    SpellInfo const* info = sSpellMgr->GetSpellInfo(spellId);
+    if (!bot || !info || !bot->HasAuraType(SPELL_AURA_MOD_SHAPESHIFT))
+        return false;
+    if (info->CheckShapeshift(bot->GetShapeshiftForm()) == SpellCastResult::SPELL_CAST_OK)
+        return false;
+    bot->RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT);
+    return true;
+}
+
 // Face + stop so SPELL_FAILED_UNIT_NOT_INFRONT / moving-cast failures don't
 // silently no-op (bots previously called CastSpell and assumed success).
 void PrepareHostileCast(Player* bot, Unit* castTarget)
@@ -663,7 +726,9 @@ bool CastSpell(Player* bot, Unit* enemy, uint32 spellId)
     // Only force self for known self-buffs / ground AoE. Do NOT use
     // !NeedsExplicitUnitTarget() — that redirected many damage spells onto the
     // caster and made every cast fail (no abilities on recount).
-    Unit* castTarget = IsSelfCastInRotation(spellId) ? static_cast<Unit*>(bot) : enemy;
+    // Cone of Cold has no unit target; it hits whatever is in front of the caster.
+    bool const cone = spellId == 120;
+    Unit* castTarget = (IsSelfCastInRotation(spellId) || cone) ? static_cast<Unit*>(bot) : enemy;
     if (!castTarget)
         return false;
 
@@ -679,7 +744,9 @@ bool CastSpell(Player* bot, Unit* enemy, uint32 spellId)
     // Off-GCD spells (Taunt, etc.) must not StopMoving — that cancels Charge mid-flight
     // when we fire taunt in the same tick after a successful Charge.
     bool const offGcd = info->StartRecoveryTime == 0;
-    if (castTarget != bot)
+    if (cone && enemy)
+        PrepareHostileCast(bot, enemy);
+    else if (castTarget != bot)
     {
         if (offGcd)
         {
@@ -1190,6 +1257,20 @@ namespace
         return false;
     }
 
+    // Aspect of the Hawk (12), or the Iron Hawk talent (45) that replaces it.
+    bool TryHunterAspect(Player* bot)
+    {
+        enum : uint32 { ASPECT_OF_THE_HAWK = 13165, ASPECT_OF_THE_IRON_HAWK = 109260 };
+
+        if (bot->IsMounted() || HasAuraUp(bot, ASPECT_OF_THE_IRON_HAWK))
+            return false;
+        if (TryCastBuff(bot, ASPECT_OF_THE_IRON_HAWK))
+            return true;
+        if (bot->HasSpell(ASPECT_OF_THE_IRON_HAWK) || HasAuraUp(bot, ASPECT_OF_THE_HAWK))
+            return false;
+        return TryCastBuff(bot, ASPECT_OF_THE_HAWK);
+    }
+
     // Grimoire of Sacrifice needs a demon out, and a sacrificed Felhunter grants Spell Lock.
     bool TryWarlockPet(Player* bot)
     {
@@ -1502,6 +1583,8 @@ bool TryMaintainBuffs(Player* bot)
             break;
         case CLASS_HUNTER:
             if (TryHunterPet(bot))
+                return true;
+            if (TryHunterAspect(bot))
                 return true;
             break;
         case CLASS_WARLOCK:
@@ -1864,7 +1947,14 @@ uint32 SelectNextSpell(Player* bot, Unit* target)
     ctx.bot = bot;
     ctx.target = target;
     ctx.enemies = CountNearbyEnemies(bot, 10.0f);
-    if (!StrategyOn(bot, "aoe"))
+    if (StrategyOn(bot, "aoe"))
+    {
+        // Ranged bots stand outside the pack, so count enemies on the target too.
+        uint32 const packed = CountEnemiesNear(bot, target, 8.0f);
+        if (packed > ctx.enemies)
+            ctx.enemies = packed;
+    }
+    else
         ctx.enemies = 1;
     ctx.targetHealthPct = UnitHealthPct(target);
     ctx.comboPoints = bot->GetComboPoints();
@@ -1908,10 +1998,23 @@ uint32 SelectNextSpell(Player* bot, Unit* target)
         case SPEC_DRUID_RESTORATION:     return SelectRestorationDruidDps(ctx);
         case SPEC_MONK_MISTWEAVER:       return SelectMistweaverDps(ctx);
         default:
-            // Low-level / unset spec: still run the class rotation.
-            if (bot->getClass() == CLASS_HUNTER)
-                return SelectBeastMastery(ctx);
-            return 0;
+            // No specialization before level 10: run the class line that only needs
+            // baseline spells (spec spells are skipped by CanTryCast).
+            switch (bot->getClass())
+            {
+                case CLASS_WARRIOR:      return SelectArms(ctx);
+                case CLASS_PALADIN:      return SelectRetribution(ctx);
+                case CLASS_HUNTER:       return SelectBeastMastery(ctx);
+                case CLASS_ROGUE:        return SelectCombat(ctx);
+                case CLASS_PRIEST:       return SelectShadow(ctx);
+                case CLASS_DEATH_KNIGHT: return SelectFrostDK(ctx);
+                case CLASS_SHAMAN:       return SelectElemental(ctx);
+                case CLASS_MAGE:         return SelectFrostMage(ctx);
+                case CLASS_WARLOCK:      return SelectAffliction(ctx);
+                case CLASS_MONK:         return SelectWindwalker(ctx);
+                case CLASS_DRUID:        return SelectLowLevelDruid(ctx);
+                default:                 return 0;
+            }
     }
 }
 

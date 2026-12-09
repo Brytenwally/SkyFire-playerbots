@@ -14,13 +14,17 @@
 #define _SF_PLAYERBOT_MGR_H
 
 #include "Define.h"
+#include "BotQuestSpawns.h"
 #include <deque>
+#include <chrono>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 class WorldSession;
+class WorldPacket;
 class Player;
 class PlayerbotAI;
 class Group;
@@ -33,8 +37,16 @@ public:
     // (Re)reads module settings from the worldserver configuration.
     void LoadConfig();
 
+    // Startup or world-thread barrier only; never called from map workers.
+    void LoadQuestSpawns();
+    BotQuestSpawns const& GetQuestSpawns() const { return _questSpawns; }
+
     // Called every world tick (from the module's WorldScript::OnUpdate).
     void Update(uint32 diff);
+
+    // Immutable during parallel map updates; rebuilt on the world thread
+    // after the map-update barrier. GUIDs are resolved before use.
+    std::vector<uint64> const& GetRealPlayerGuids() const { return _realPlayerGuids; }
 
     // Ticks a single bot's AI (from PlayerScript::OnUpdate).
     void UpdateBotAI(Player* bot, uint32 diff);
@@ -200,6 +212,24 @@ public:
     void GetBotGuids(std::vector<uint64>& out) const;
 
 private:
+    struct GuildRequest
+    {
+        uint64 bot = 0;
+        uint64 generation = 0;
+        uint64 petition = 0; // zero means a guild invitation
+        uint64 owner = 0;
+        std::chrono::steady_clock::time_point received;
+    };
+    void ObserveGuildPacket(uint64 bot, uint64 generation, WorldPacket const& packet);
+    void ProcessGuildRequests();
+    bool CanRecruitBot(Player* requester, Player* bot) const;
+    bool _signGuildCharters = true;
+    bool _acceptGuildInvites = true;
+    uint64 _nextGuildGeneration = 0;
+    std::unordered_map<uint64, uint64> _guildGenerations;
+    std::mutex _guildRequestsMutex;
+    std::deque<GuildRequest> _guildRequests;
+
     PlayerbotMgr() = default;
     ~PlayerbotMgr() = default;
     PlayerbotMgr(PlayerbotMgr const&) = delete;
@@ -386,6 +416,9 @@ private:
     // Role/spec remembered at create when InitOnCreate=0; applied on first login.
     std::unordered_map<uint64, PendingBotInit> _deferredInits;
 
+    BotQuestSpawns _questSpawns;
+    bool _questSpawnsReloadPending = true;
+    std::vector<uint64> _realPlayerGuids;
     std::unordered_map<uint64 /*characterGuid*/, WorldSession*> _bots;
     std::unordered_map<uint64 /*characterGuid*/, PlayerbotAI*> _ai;
     std::unordered_set<uint64 /*characterGuid*/> _randomBots; // subset managed by the pool

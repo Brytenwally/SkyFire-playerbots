@@ -77,6 +77,9 @@ namespace BotRotation
 
     // Helpers used by per-spec lists.
     uint32 CountNearbyEnemies(Player* bot, float range);
+    // Hostiles around `around` that `bot` can attack. 0 when there are none
+    // (unlike CountNearbyEnemies, which reports 1 when the search is empty).
+    uint32 CountEnemiesNear(Player* bot, Unit* around, float range);
     // Major (multi-minute) cooldowns: +boost and a target worth it (boss, elite,
     // player) or a pack of 3+, so open-world trash doesn't eat them.
     bool WantsCooldowns(Context const& ctx);
@@ -102,6 +105,9 @@ namespace BotRotation
     // shapeshift first — form spells have SPELL_ATTR0_NOT_SHAPESHIFT, so Bear /
     // Cat / Moonkin fail while another form is already up.
     bool ReadyToShapeshift(Player* bot, uint32 formSpellId);
+    // Drop Cat / Moonkin / etc. when `spellId` cannot be cast in the current form.
+    // Returns true if a form was removed.
+    bool BreakFormForSpell(Player* bot, uint32 spellId);
     bool IsSelfCastSpell(uint32 spellId);
     // Off-hand is an actual shield (not a held weapon / tome).
     bool HasShieldEquipped(Player* bot);

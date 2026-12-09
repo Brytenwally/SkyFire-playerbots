@@ -32,14 +32,49 @@ This module is being ported in phases. What is present today:
 * Per-spec rotation framework under `src/rotations/` (Hekili `.simc` as offline
   reference).
 
+### Guilds and charters
+
+Offer a guild charter to an online bot through the normal client interface, or
+invite it with `/ginvite BotName`. Socketless bots sign eligible charters and
+accept eligible invitations automatically. Turning in a charter adds its bot
+signers through the core's normal guild creation process. Membership is saved
+in the character database and survives bot logout and server restarts.
+
+`Playerbots.Guild.SignCharters` and `Playerbots.Guild.AcceptInvites` default to
+`1`; set either to `0` in `playerbots.conf` and use `.playerbots reload` to
+disable that response. Dedicated accounts matching `RandomBots.AccountPrefix`
+can be recruited by any eligible player. Human-owned alt bots respond only to
+their account owner or a GM. Self-bot players retain manual control.
+
+Normal core rules still apply, including faction restrictions, existing guild
+membership, pending invitations, and **one charter signature per account**.
+Use bots from different accounts for multiple signatures. Bots do not leave an
+existing guild automatically. No database migration is needed.
+
+Requires a core with `WorldSession::SetPacketObserver` (SkyFire commit
+`d4b0e568ba` or later). Social responses run on the world thread, including for
+throttled bots; pending requests expire after 30 seconds and are discarded on
+relogin. The queue is bounded at 1,024 requests, processed at most 16 per tick;
+offers dropped during saturation can be sent again.
+
+Validation: `tests/BotGuildPacketsTests.cpp` uses core ByteBuffer headers to
+check charter decoding, duplicate-signature notifications, truncated packets,
+GUID encoding, and signature requests. For an in-game check, offer a charter
+to bots from different accounts, turn it in, then log a member bot out and in
+and check the guild roster. Also test `/ginvite` and verify same-account and
+opposite-faction charter offers still obey the core rules.
+
 ### Self-bot mode
 
 `.playerbots self` attaches AI to **your** character without replacing the
 client session:
 
-* You move and jump as normal.
+* You move and jump as normal until you whisper yourself `nc +walk`.
 * In combat the AI picks a target (selection / attackers / `attack` order) and
   casts the class filler when you are in range with LoS.
+* `nc +walk` / `co +walk` (and `-walk`) lets the bot path to loot, to the right
+  target, and out of bad ground, then gives you the keys back while it is idle.
+  See [COMMANDS.md](COMMANDS.md).
 * `.playerbots init` refreshes gear and spec. On yourself: `.playerbots init`
   or `.playerbots init self`. Whisper a bot `autogear` to upgrade its gear for
   its current spec, or `maintenance` to refresh spells/talents/glyphs/mounts,
@@ -77,7 +112,7 @@ created characters are picked up by the random-bot pool automatically.
 `.playerbots init` re-gears an active bot for its **current level** and spec
 (level is unchanged unless you pass `relevel`):
 
-* Existing equipment (except shirt/tabard) is cleared and each slot is refilled
+* Existing equipment is preserved until a replacement is successfully equipped; each slot is filled
   with the best uncommon-to-epic item the bot can equip, biased toward the
   spec's primary stat (STR/AGI/INT). Armor slots prefer the heaviest armor type
   the class can wear at that level; weapons/shields/off-hands/ranged are chosen
@@ -134,6 +169,30 @@ Preferred mounts: the table is also created at runtime with
 `CREATE TABLE IF NOT EXISTS` on module load, so a fresh characters DB will not
 error. Keep the SQL file for tooling, backups, and manual apply.
 
+## Quest travel spawn index
+
+Quest travel loads creature and game-object spawn coordinates into a shared
+in-memory index at startup. AI lookups, including missing entries, require no
+SQL or connection-pool locks. Creature and game-object IDs are separate; travel
+selects the nearest same-map spawn from all positions instead of the first eight.
+
+After changing spawn coordinates, run `.playerbots reload`. The index rebuilds
+on the world thread after map workers finish. Its two bulk reads can briefly
+delay that update; avoid repeated reloads during load tests. If either read fails
+or its table is empty, the previous snapshot is retained and an error is logged.
+On initial failure, long-distance objective travel remains unavailable until a
+successful reload; nearby objective handling continues. AI never falls back to SQL.
+
+This is a static travel hint, not a live phase/respawn-state index. No schema or
+configuration changes are required.
+
+Standalone regression test:
+
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror -pthread tests/BotQuestSpawnsTests.cpp -o /tmp/bot-quest-spawns-test
+/tmp/bot-quest-spawns-test
+```
+
 ## Why this is a port, not a drop-in
 
 The upstream module targets AzerothCore, which is WotLK (3.3.5a). SkyFire is
@@ -141,3 +200,7 @@ MoP (5.4.8): the class/spell system, talent trees, LFG internals, packet/opcode
 layout, and many core APIs differ substantially. Upstream also requires a
 *forked core* with extra hooks, so a straight copy does not compile. `PORTING.md`
 describes the staged approach used here.
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE.md).
